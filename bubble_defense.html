@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Bubble Defense</title>
+<style>
+  html,body{margin:0;padding:0;overflow:hidden;background:#0a0e1a;height:100%}
+  canvas{display:block;touch-action:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* ================= НАСТРОЙКИ ================= */
+const COLORS = [
+  {name:'Red',     c:'#ff3b3b'},
+  {name:'Green',   c:'#2ecc40'},
+  {name:'Blue',    c:'#2b7bff'},
+  {name:'Yellow',  c:'#ffe600'},
+  {name:'Magenta', c:'#ff2bff'},
+  {name:'Cyan',    c:'#00e5ff'},
+];
+// White (#fff) НЕ используется — цвет игрока/проигрыша
+const LEVELS = [
+  {name:'Уровень 1 — Легко',   speed:28, spawn:2.4},
+  {name:'Уровень 2 — Средне',  speed:45, spawn:1.6},
+  {name:'Уровень 3 — ХАРДКОР', speed:65, spawn:1.0},
+];
+const PLAYER_R      = 26;
+const BALL_R        = 16;
+const STOP_R        = PLAYER_R + BALL_R*1.1;
+const LOSE_R        = 105;
+const LOSE_COUNT    = 12;
+const LOSE_TIME     = 5;
+const WIN_SCORE     = 1000;
+const BULLET_SPD    = 620;
+const BALL_RICOCHETS= 2;    // сколько раз пуля рикошетит от чужих шаров
+const WALL_BOUNCES  = 4;    // максимум отскоков от стен
+const BULLET_LIFE   = 5;    // сек жизни пули
+const SWAP_CD       = 3;    // перезарядка смены заряда
+const GOLD_R        = 150;  // радиус взрыва золотого бонуса
+const FREEZE_T      = 3;    // заморозка врагов, сек
+
+/* ================= СОСТОЯНИЕ ================= */
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+let W, H, CX, CY;
+function resize(){ W=cv.width=innerWidth; H=cv.height=innerHeight; CX=W/2; CY=H/2; }
+addEventListener('resize', resize); resize();
+
+let scene    = 'menu';       // menu | play | win | lose
+let paused   = false;
+let mode     = 'classic';    // classic | endless
+let level    = 0;
+let wave     = 1, waveTotal = 0, waveSpawned = 0, waveKilled = 0;
+let playTime = 0, bannerT = 0;
+
+let score    = 0;
+let enemies  = [];   // {x,y,color,type:'n'|'gold'|'rainbow'|'freeze',phase}
+let bullets  = [];   // {x,y,vx,vy,color,ric,wall,life}
+let particles= [];
+let floats   = [];   // {x,y,txt,life,max,color}
+let ammoCur, ammoNext;
+let aim = 0;
+let spawnTimer = 0, bonusTimer = 10;
+let dangerTimer = 0, pulseT = 0;
+let freezeTimer = 0;          // заморозка врагов
+let shootCd = 0, swapCd = 0;
+let loseAnim = 0;
+let shake = 0;
+let buttons = [];
+const PB = {x:0,y:10,w:44,h:34};   // кнопка паузы (x пересчитывается в draw)
+
+/* Рекорды */
+function loadBest(){ return +(localStorage.getItem('bd_best')||0); }
+function loadBestWave(){ return +(localStorage.getItem('bd_wave')||0); }
+let newBest = false;
+
+/* ================= УТИЛИТЫ ================= */
+const rand  = (a,b)=>a+Math.random()*(b-a);
+const pick  = arr=>arr[Math.floor(Math.random()*arr.length)];
+const dist2 = (a,b)=>{const dx=a.x-b.x,dy=a.y-b.y;return dx*dx+dy*dy;};
+
+if(!CanvasRenderingContext2D.prototype.roundRect){
+  CanvasRenderingContext2D.prototype.roundRect = function(x,y,w,h,r){
+    this.moveTo(x+r,y);
+    this.arcTo(x+w,y,x+w,y+h,r); this.arcTo(x+w,y+h,x,y+h,r);
+    this.arcTo(x,y+h,x,y,r);     this.arcTo(x,y,x+w,y,r);
+    return this;
+  };
+}
+
+/* Цвет заряда: с весами в пользу цветов, которые есть на экране */
+function pickAmmoColor(){
+  if(enemies.length===0) return pick(COLORS);
+  const cnt={};
+  enemies.forEach(e=>{ if(e.type==='n') cnt[e.color.name]=(cnt[e.color.name]||0)+1; });
+  const pool=[];
+  COLORS.forEach(c=>{ for(let i=0;i<(cnt[c.name]||0)+1;i++) pool.push(c); });
+  return pick(pool);
+}
+
+/* ================= ЗВУК (Web Audio, без файлов) ================= */
+let AC = null;
+function initAudio(){
+  if(AC) return;
+  try{ AC = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ AC=null; }
+}
+function beepAt(f0,f1,dur,type,vol,delay=0){
+  if(!AC) return;
+  try{
+    const t = AC.currentTime + delay;
+    const o = AC.createOscillator(), g = AC.createGain();
+    o.type = type; o.frequency.setValueAtTime(f0, t);
+    if(f1) o.frequency.exponentialRampToValueAtTime(Math.max(f1,1), t+dur);
+    g.gain.setValueAtTime(vol, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t+dur+0.02);
+  }catch(e){}
+}
+const sShoot  = ()=>beepAt(600,220,0.09,'sawtooth',0.10);
+const sGlue   = ()=>beepAt(180,120,0.06,'square',0.07);
+const sPop    = n =>beepAt(240+n*45,(240+n*45)*2.2,0.20,'sine',0.20);
+const sRico   = ()=>beepAt(900,1400,0.05,'triangle',0.08);
+const sWall   = ()=>beepAt(500,380,0.05,'triangle',0.06);
+const sDanger = ()=>beepAt(120,88,0.25,'sine',0.16);
+const sSwap   = ()=>{ beepAt(440,440,0.05,'square',0.08); beepAt(660,660,0.07,'square',0.08,0.07); };
+const sGold   = ()=>beepAt(70,38,0.5,'sine',0.35);
+const sRainbow= ()=>{ [520,660,880].forEach((f,i)=>beepAt(f,f,0.12,'triangle',0.12,i*0.08)); };
+const sFreeze = ()=>beepAt(1400,900,0.30,'sine',0.12);
+const sWave   = ()=>beepAt(400,820,0.30,'triangle',0.16);
+const sWin    = ()=>{ [523,659,784,1047].forEach((f,i)=>beepAt(f,f,0.22,'triangle',0.15,i*0.13)); };
+const sLose   = ()=>beepAt(300,60,1.2,'sawtooth',0.18);
+
+/* ================= СПАВН / ВЫСТРЕЛ ================= */
+function edgePos(){
+  const a = rand(0, Math.PI*2);
+  const R = Math.hypot(W,H)/2 + 40;
+  return {x: CX + Math.cos(a)*R, y: CY + Math.sin(a)*R};
+}
+function spawnEnemy(){
+  const p = edgePos();
+  enemies.push({x:p.x, y:p.y, color:pick(COLORS), type:'n', phase:rand(0,6)});
+  if(mode==='endless') waveSpawned++;
+}
+function spawnBonus(){
+  const p = edgePos();
+  const type = pick(['gold','rainbow','freeze']);
+  enemies.push({x:p.x, y:p.y, color:pick(COLORS), type, phase:rand(0,6)});
+}
+function fire(){
+  if(shootCd>0 || scene!=='play' || paused) return;
+  shootCd = 0.28;
+  const bx = CX + Math.cos(aim)*(PLAYER_R+BALL_R+2);
+  const by = CY + Math.sin(aim)*(PLAYER_R+BALL_R+2);
+  bullets.push({x:bx,y:by,vx:Math.cos(aim)*BULLET_SPD,vy:Math.sin(aim)*BULLET_SPD,
+                color:ammoCur, ric:BALL_RICOCHETS, wall:WALL_BOUNCES, life:BULLET_LIFE});
+  sShoot();
+}
+function swapAmmo(){
+  if(swapCd>0 || scene!=='play' || paused) return;
+  ammoCur = ammoNext;
+  ammoNext = pickAmmoColor();
+  swapCd = SWAP_CD;
+  sSwap();
+}
+
+/* ================= Bubble-логика: группа 2+ ================= */
+function tryPop(startBall){
+  const group=[startBall];
+  const seen=new Set([startBall]);
+  for(let i=0;i<group.length;i++){
+    const b=group[i];
+    for(const o of enemies){
+      if(seen.has(o) || o.type!=='n' || o.color.name!==b.color.name) continue;
+      if(dist2(b,o) <= (BALL_R*2*1.15)**2){ seen.add(o); group.push(o); }
+    }
+  }
+  if(group.length>=2){
+    const n = group.length;
+    group.forEach(g=>{
+      for(let k=0;k<10;k++) particles.push({x:g.x,y:g.y,vx:rand(-120,120),vy:rand(-120,120),
+        life:0.6,max:0.6,color:g.color.c});
+      enemies.splice(enemies.indexOf(g),1);
+      if(mode==='endless') waveKilled++;
+    });
+    let pts = n*10 + (n>2 ? (n-2)*5 : 0);
+    score += pts;
+    floats.push({x:startBall.x, y:startBall.y-20, txt:'+'+pts, life:0.9, max:0.9, color:startBall.color.c});
+    if(n>=4) shake = Math.min(shake+n*1.2, 10);
+    sPop(n);
+  }
+}
+function goldExplode(g){
+  enemies.splice(enemies.indexOf(g),1);
+  const hitList = enemies.filter(e=>Math.hypot(e.x-g.x,e.y-g.y)<GOLD_R);
+  hitList.forEach(e=>{
+    for(let k=0;k<8;k++) particles.push({x:e.x,y:e.y,vx:rand(-160,160),vy:rand(-160,160),
+      life:0.6,max:0.6,color:e.color.c});
+    enemies.splice(enemies.indexOf(e),1);
+    if(mode==='endless') waveKilled++;
+    score += 10;
+  });
+  for(let k=0;k<30;k++) particles.push({x:g.x,y:g.y,vx:rand(-260,260),vy:rand(-260,260),
+    life:0.8,max:0.8,color:'#ffd700'});
+  floats.push({x:g.x,y:g.y,txt:'ВЗРЫВ +'+(hitList.length*10),life:1.1,max:1.1,color:'#ffd700'});
+  shake = 12;
+  sGold();
+}
+function freezeAll(f){
+  enemies.splice(enemies.indexOf(f),1);
+  freezeTimer = FREEZE_T;
+  for(let k=0;k<16;k++) particles.push({x:f.x,y:f.y,vx:rand(-100,100),vy:rand(-100,100),
+    life:0.7,max:0.7,color:'#9fdcff'});
+  floats.push({x:f.x,y:f.y,txt:'ЗАМОРОЗКА ВРАГОВ!',life:1.0,max:1.0,color:'#9fdcff'});
+  sFreeze();
+}
+
+/* ================= ФИНАЛ / РЕКОРДЫ ================= */
+function endGame(win){
+  scene = win ? 'win' : 'lose';
+  loseAnim = 0; newBest = false;
+  if(score > loadBest()){ localStorage.setItem('bd_best', score); newBest = true; }
+  if(mode==='endless' && wave > loadBestWave()){ localStorage.setItem('bd_wave', wave); newBest = true; }
+  if(win) sWin(); else sLose();
+}
+
+/* ================= ОБНОВЛЕНИЕ ================= */
+let last = performance.now();
+function loop(now){
+  const dt = Math.min((now-last)/1000, 0.05);
+  last = now;
+  if(scene==='play' && !paused) update(dt);
+  if(scene==='lose') loseAnim = Math.min(loseAnim+dt*0.8, 1);
+  shake = Math.max(0, shake - dt*30);
+  draw();
+  requestAnimationFrame(loop);
+}
+function startGame(m, l){
+  mode = m; level = l;
+  score=0; enemies=[]; bullets=[]; particles=[]; floats=[];
+  dangerTimer=0; spawnTimer=0.5; bonusTimer = m==='classic' ? 30 : 10;
+  freezeTimer=0; shootCd=0; swapCd=0; loseAnim=0; playTime=0; shake=0; newBest=false;
+  paused=false;
+  wave=1; waveSpawned=0; waveKilled=0; waveTotal=18+wave*6; bannerT=0;
+  ammoCur=pickAmmoColor(); ammoNext=pickAmmoColor();
+  scene='play';
+}
+function waveParams(w){
+  return { speed: Math.min(30+w*6, 95), spawn: Math.max(2.4-w*0.15, 0.8) };
+}
+
+function update(dt){
+  const L = mode==='classic' ? LEVELS[level] : waveParams(wave);
+  playTime += dt;
+  if(shootCd>0) shootCd -= dt;
+  if(swapCd>0)  swapCd  -= dt;
+  if(freezeTimer>0) freezeTimer -= dt;
+  if(bannerT>0) bannerT -= dt;
+
+  /* --- спавн врагов со всех сторон --- */
+  if(bannerT<=0){
+    if(mode==='classic'){
+      spawnTimer -= dt;
+      if(spawnTimer<=0){ spawnEnemy(); spawnTimer = L.spawn*rand(0.7,1.3); }
+    } else {
+      if(waveSpawned < waveTotal){
+        spawnTimer -= dt;
+        if(spawnTimer<=0){ spawnEnemy(); spawnTimer = L.spawn*rand(0.7,1.3); }
+      }
+    }
+  }
+
+  /* --- спавн бонусов --- */
+  const bonusAllowed = mode==='classic' ? playTime>30 : true;
+  if(bonusAllowed){
+    bonusTimer -= dt;
+    if(bonusTimer<=0){ spawnBonus(); bonusTimer = rand(12,15); }
+  }
+
+  /* --- движение врагов к центру (если не заморожены) --- */
+  for(const e of enemies){
+    if(freezeTimer>0) break;
+    const dx=CX-e.x, dy=CY-e.y, d=Math.hypot(dx,dy)||1;
+    if(d>STOP_R){ e.x+=dx/d*L.speed*dt; e.y+=dy/d*L.speed*dt; }
+    e.phase += dt*3;
+  }
+
+  /* --- расталкивание + запрет входа в игрока --- */
+  for(let i=0;i<enemies.length;i++){
+    for(let j=i+1;j<enemies.length;j++){
+      const a=enemies[i],b=enemies[j];
+      const dx=b.x-a.x, dy=b.y-a.y, d=Math.hypot(dx,dy);
+      const min=BALL_R*2;
+      if(d>0 && d<min){
+        const push=(min-d)/2, nx=dx/d, ny=dy/d;
+        a.x-=nx*push; a.y-=ny*push; b.x+=nx*push; b.y+=ny*push;
+      }
+    }
+    const e=enemies[i], dx=e.x-CX, dy=e.y-CY, d=Math.hypot(dx,dy);
+    if(d>0 && d<PLAYER_R+BALL_R){
+      e.x=CX+dx/d*(PLAYER_R+BALL_R);
+      e.y=CY+dy/d*(PLAYER_R+BALL_R);
+    }
+  }
+
+  /* --- пули (со свип-проверкой, рикошетами и отскоками) --- */
+  for(let i=bullets.length-1;i>=0;i--){
+    const b=bullets[i];
+    b.life -= dt;
+    if(b.life<=0){ bullets.splice(i,1); continue; }
+    const spd = Math.hypot(b.vx,b.vy);
+    const steps = Math.max(1, Math.ceil(spd*dt/(BALL_R*0.5)));
+    const sx = b.vx*dt/steps, sy = b.vy*dt/steps;
+    let dead = false;
+    for(let s=0; s<steps && !dead; s++){
+      b.x += sx; b.y += sy;
+      if(b.x<-40||b.x>W+40||b.y<-40||b.y>H+40){ bullets.splice(i,1); dead=true; break; }
+      /* отскок от стен */
+      if(b.x<BALL_R && b.vx<0 || b.x>W-BALL_R && b.vx>0){ b.vx=-b.vx; if(b.wall>0){b.wall--; sWall();} }
+      if(b.y<BALL_R && b.vy<0 || b.y>H-BALL_R && b.vy>0){ b.vy=-b.vy; if(b.wall>0){b.wall--; sWall();} }
+      /* попадание в бонус или врага */
+      for(let j=enemies.length-1;j>=0;j--){
+        const e=enemies[j];
+        if(dist2(b,e) > (BALL_R*2)**2) continue;
+        if(e.type==='gold'){ goldExplode(e); bullets.splice(i,1); dead=true; break; }
+        if(e.type==='freeze'){ freezeAll(e); bullets.splice(i,1); dead=true; break; }
+        if(e.type==='rainbow'){
+          /* радужный вклеивается цветом пули */
+          e.color = b.color; e.type='n';
+          bullets.splice(i,1);
+          tryPop(e); dead=true; break;
+        }
+        if(e.color.name===b.color.name){
+          /* свой цвет — вклейка + мгновенная проверка группы */
+          bullets.splice(i,1);
+          const nb={x:b.x,y:b.y,color:b.color,type:'n',phase:0};
+          enemies.push(nb);
+          tryPop(nb); dead=true; break;
+        } else if(b.ric>0){
+          /* рикошет от чужого шара */
+          const nx=(b.x-e.x), ny=(b.y-e.y), nd=Math.hypot(nx,ny)||1;
+          const dot = (b.vx*nx + b.vy*ny)/(nd*nd);
+          b.vx -= 2*dot*nx; b.vy -= 2*dot*ny;
+          b.ric--;
+          for(let k=0;k<5;k++) particles.push({x:b.x,y:b.y,vx:rand(-80,80),vy:rand(-80,80),
+            life:0.3,max:0.3,color:'#ffffff'});
+          sRico();
+          break;
+        } else {
+          /* рикошеты кончились — вклейка чужим цветом */
+          bullets.splice(i,1);
+          const nb={x:b.x,y:b.y,color:b.color,type:'n',phase:0};
+          enemies.push(nb);
+          tryPop(nb); dead=true; break;
+        }
+      }
+    }
+  }
+
+  /* --- LoseZone: окружение игрока --- */
+  const zoneCount = enemies.filter(e=>e.type==='n' && Math.hypot(e.x-CX,e.y-CY)<LOSE_R).length;
+  if(zoneCount>=LOSE_COUNT){
+    dangerTimer += dt;
+    pulseT -= dt;
+    if(pulseT<=0){ sDanger(); pulseT = 0.5; }
+    if(dangerTimer>=LOSE_TIME){ endGame(false); return; }
+  } else {
+    dangerTimer = Math.max(0, dangerTimer-dt*2);
+    pulseT = 0;
+  }
+
+  /* --- частицы и всплывающие цифры --- */
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.x+=p.vx*dt; p.y+=p.vy*dt; p.life-=dt;
+    if(p.life<=0) particles.splice(i,1);
+  }
+  for(let i=floats.length-1;i>=0;i--){
+    const f=floats[i];
+    f.y-=30*dt; f.life-=dt;
+    if(f.life<=0) floats.splice(i,1);
+  }
+
+  /* --- зачистка волны --- */
+  if(mode==='endless' && bannerT<=0 &&
+     waveSpawned>=waveTotal && !enemies.some(e=>e.type==='n')){
+    score += 50;
+    floats.push({x:CX,y:CY-40,txt:'ВОЛНА ЗАЧИЩЕНА +50',life:1.4,max:1.4,color:'#6ab0ff'});
+    bannerT = 2.2;
+    wave++;
+    waveSpawned=0; waveKilled=0;
+    waveTotal = 18 + wave*6;
+    spawnTimer = 0.8;
+    sWave();
+  }
+
+  /* --- победа --- */
+  if(mode==='classic' && score>=WIN_SCORE){ endGame(true); }
+}
+
+/* ================= ОТРИСОВКА ================= */
+function drawBall(x,y,color,r=BALL_R){
+  ctx.beginPath();
+  ctx.arc(x,y,r,0,Math.PI*2);
+  ctx.fillStyle=color.c;
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(x-r*0.3,y-r*0.3,r*0.35,0,Math.PI*2);
+  ctx.fillStyle='rgba(255,255,255,.45)';
+  ctx.fill();
+}
+function drawEnemy(e){
+  if(e.type==='gold'){
+    const pulse = 1+0.12*Math.sin(e.phase*2);
+    ctx.beginPath(); ctx.arc(e.x,e.y,BALL_R*pulse,0,Math.PI*2);
+    ctx.fillStyle='#ffd700'; ctx.fill();
+    ctx.beginPath(); ctx.arc(e.x-e.phase%6, e.y-e.phase%4, 3, 0, Math.PI*2);
+    ctx.fillStyle='rgba(255,255,255,.9)'; ctx.fill();
+    ctx.strokeStyle='#a67c00'; ctx.lineWidth=2; ctx.stroke();
+    return;
+  }
+  if(e.type==='rainbow'){
+    const hue = (e.phase*60)%360;
+    ctx.beginPath(); ctx.arc(e.x,e.y,BALL_R,0,Math.PI*2);
+    ctx.fillStyle=`hsl(${hue},90%,60%)`; ctx.fill();
+    ctx.beginPath(); ctx.arc(e.x-BALL_R*0.3,e.y-BALL_R*0.3,BALL_R*0.35,0,Math.PI*2);
+    ctx.fillStyle='rgba(255,255,255,.5)'; ctx.fill();
+    return;
+  }
+  if(e.type==='freeze'){
+    drawBall(e.x,e.y,{c:'#9fdcff'});
+    ctx.strokeStyle='#e8f8ff'; ctx.lineWidth=2;
+    for(let i=0;i<6;i++){
+      const a=i*Math.PI/3 + e.phase*0.5;
+      ctx.beginPath();
+      ctx.moveTo(e.x,e.y);
+      ctx.lineTo(e.x+Math.cos(a)*9, e.y+Math.sin(a)*9);
+      ctx.stroke();
+    }
+    return;
+  }
+  drawBall(e.x,e.y,e.color);
+  if(freezeTimer>0){
+    ctx.beginPath(); ctx.arc(e.x,e.y,BALL_R+3,0,Math.PI*2);
+    ctx.strokeStyle='rgba(160,220,255,.8)'; ctx.lineWidth=2; ctx.stroke();
+  }
+}
+function drawEndlessOrLevelLabel(){
+  return mode==='classic' ? LEVELS[level].name : 'Волна '+wave+' — осталось '+(waveTotal-waveKilled);
+}
+function drawHUD(){
+  ctx.textAlign='left';
+  ctx.font='bold 20px Arial';
+  ctx.fillStyle='#fff';
+  const scoreTxt = mode==='classic' ? `Очки: ${score} / ${WIN_SCORE}` : `Очки: ${score}`;
+  ctx.fillText(scoreTxt, 16, 32);
+  ctx.font='bold 16px Arial';
+  ctx.fillStyle='#9fb0d0';
+  ctx.fillText(drawEndlessOrLevelLabel(), 16, 56);
+  /* прогресс цели */
+  ctx.fillStyle='#222'; ctx.fillRect(16,64,200,8);
+  if(mode==='classic'){
+    ctx.fillStyle='#7CFC00';
+    ctx.fillRect(16,64,Math.min(200,200*score/WIN_SCORE),8);
+  } else {
+    ctx.fillStyle='#6ab0ff';
+    ctx.fillRect(16,64,Math.min(200,200*waveKilled/waveTotal),8);
+  }
+  /* кнопка паузы */
+  PB.x = W-58;
+  ctx.fillStyle='rgba(255,255,255,.1)';
+  ctx.strokeStyle='rgba(255,255,255,.5)'; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.roundRect(PB.x,PB.y,PB.w,PB.h,8); ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#fff'; ctx.font='bold 14px Arial'; ctx.textAlign='center';
+  ctx.fillText(paused?'▶':'❚❚', PB.x+PB.w/2, PB.y+22);
+  /* следующий заряд + кольцо перезарядки */
+  ctx.textAlign='right';
+  ctx.fillStyle='#ccc'; ctx.font='14px Arial';
+  if(swapCd>0){
+    ctx.fillText('сменить через '+Math.ceil(swapCd)+' с', W-46, H-46);
+  } else {
+    ctx.fillText('сменить: ПКМ или тап', W-46, H-46);
+  }
+  ctx.fillText('следующий:', W-46, H-24);
+  drawBall(W-26, H-30, ammoNext, 12);
+  if(swapCd>0){
+    ctx.beginPath();
+    ctx.arc(W-26, H-30, 16, -Math.PI/2, -Math.PI/2 + (1-swapCd/SWAP_CD)*Math.PI*2);
+    ctx.strokeStyle='#7CFC00'; ctx.lineWidth=2.5; ctx.stroke();
+  }
+}
+function drawGame(){
+  ctx.save();
+  if(shake>0) ctx.translate(rand(-shake,shake), rand(-shake,shake));
+  /* LoseZone */
+  const danger = dangerTimer>0;
+  ctx.beginPath(); ctx.arc(CX,CY,LOSE_R,0,Math.PI*2);
+  ctx.strokeStyle = danger
+    ? `rgba(255,60,60,${0.5+0.5*Math.sin(performance.now()/120)})`
+    : 'rgba(255,255,255,0.15)';
+  ctx.setLineDash([8,8]); ctx.lineWidth=2; ctx.stroke(); ctx.setLineDash([]);
+  /* враги, пули, частицы */
+  enemies.forEach(drawEnemy);
+  bullets.forEach(b=>drawBall(b.x,b.y,b.color));
+  particles.forEach(p=>{
+    ctx.globalAlpha=p.life/p.max;
+    ctx.beginPath(); ctx.arc(p.x,p.y,4,0,Math.PI*2);
+    ctx.fillStyle=p.color; ctx.fill();
+    ctx.globalAlpha=1;
+  });
+  /* линия прицела */
+  ctx.beginPath();
+  ctx.setLineDash([6,8]);
+  ctx.moveTo(CX+Math.cos(aim)*(PLAYER_R+BALL_R+24), CY+Math.sin(aim)*(PLAYER_R+BALL_R+24));
+  ctx.lineTo(CX+Math.cos(aim)*Math.min(W,H)*0.45, CY+Math.sin(aim)*Math.min(W,H)*0.45);
+  ctx.strokeStyle='rgba(255,255,255,.35)'; ctx.lineWidth=2; ctx.stroke();
+  ctx.setLineDash([]);
+  /* дуло (прозрачное, цвет заряда) */
+  ctx.save();
+  ctx.translate(CX,CY); ctx.rotate(aim);
+  ctx.fillStyle=ammoCur.c; ctx.globalAlpha=0.45;
+  ctx.fillRect(0,-9,PLAYER_R+BALL_R+22,18);
+  ctx.globalAlpha=1;
+  ctx.strokeStyle='rgba(255,255,255,.7)';
+  ctx.strokeRect(0,-9,PLAYER_R+BALL_R+22,18);
+  ctx.beginPath(); ctx.arc(PLAYER_R+BALL_R+22,0,7,0,Math.PI*2);
+  ctx.fillStyle=ammoCur.c; ctx.fill();
+  ctx.restore();
+  /* башня */
+  ctx.beginPath(); ctx.arc(CX,CY,PLAYER_R,0,Math.PI*2);
+  ctx.fillStyle='#e8ecf5'; ctx.fill();
+  ctx.beginPath(); ctx.arc(CX,CY,PLAYER_R*0.55,0,Math.PI*2);
+  ctx.fillStyle=ammoCur.c; ctx.globalAlpha=.85; ctx.fill(); ctx.globalAlpha=1;
+  /* предупреждение заморозки игрока */
+  if(danger){
+    ctx.fillStyle='#ff4d4d';
+    ctx.font='bold 22px Arial'; ctx.textAlign='center';
+    ctx.fillText('ЗАМОРОЗКА ЧЕРЕЗ '+Math.ceil(LOSE_TIME-dangerTimer), CX, 84);
+    const k=dangerTimer/LOSE_TIME;
+    ctx.beginPath(); ctx.arc(CX,CY,PLAYER_R+k*PLAYER_R*1.5,0,Math.PI*2);
+    ctx.fillStyle=`rgba(255,255,255,${k*0.8})`; ctx.fill();
+  }
+  /* таймер заморозки врагов */
+  if(freezeTimer>0){
+    ctx.fillStyle='#9fdcff';
+    ctx.font='bold 18px Arial'; ctx.textAlign='center';
+    ctx.fillText('ВРАГИ ЗАМОРОЖЕНЫ: '+Math.ceil(freezeTimer), CX, 110);
+  }
+  /* всплывающие цифры */
+  floats.forEach(f=>{
+    ctx.globalAlpha=f.life/f.max;
+    ctx.fillStyle=f.color;
+    ctx.font='bold 16px Arial'; ctx.textAlign='center';
+    ctx.fillText(f.txt, f.x, f.y);
+    ctx.globalAlpha=1;
+  });
+  /* баннер волны */
+  if(bannerT>0){
+    ctx.fillStyle='rgba(60,120,255,.25)';
+    ctx.fillRect(0, CY-46, W, 76);
+    ctx.fillStyle='#6ab0ff';
+    ctx.font='bold 40px Arial'; ctx.textAlign='center';
+    ctx.fillText('ВОЛНА '+wave, CX, CY+4);
+  }
+  ctx.restore();
+  drawHUD();
+  /* плашка паузы */
+  if(paused){
+    ctx.fillStyle='rgba(10,14,26,.65)';
+    ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#fff';
+    ctx.font='bold 42px Arial'; ctx.textAlign='center';
+    ctx.fillText('ПАУЗА', CX, CY-10);
+    ctx.font='16px Arial'; ctx.fillStyle='#9fb0d0';
+    ctx.fillText('P или Esc — продолжить', CX, CY+24);
+  }
+}
+function drawMenu(){
+  ctx.fillStyle='#fff';
+  ctx.font='bold 44px Arial'; ctx.textAlign='center';
+  ctx.fillText('BUBBLE DEFENSE', CX, CY-220);
+  ctx.font='16px Arial'; ctx.fillStyle='#9fb0d0';
+  ctx.fillText('Стреляй кругляшами того же цвета: группа 2 и более схлопывается.', CX, CY-186);
+  ctx.fillText('Не дай 12 шарам окружить башню на 5 секунд!', CX, CY-162);
+  ctx.font='bold 17px Arial';
+  ctx.fillStyle='#ffd700';
+  ctx.fillText('Рекорд очков: '+loadBest()+'   •   Лучшая волна: '+loadBestWave(), CX, CY-128);
+  const labels = [
+    {t:LEVELS[0].name, a:()=>startGame('classic',0)},
+    {t:LEVELS[1].name, a:()=>startGame('classic',1)},
+    {t:LEVELS[2].name, a:()=>startGame('classic',2)},
+    {t:'БЕСКОНЕЧНЫЙ РЕЖИМ — ВОЛНЫ', a:()=>startGame('endless',0), blue:true},
+  ];
+  labels.forEach((it,i)=>{
+    const y = CY-70+i*66;
+    buttons.push({x:CX-160,y:y-26,w:320,h:52,act:it.a});
+    ctx.fillStyle = it.blue ? 'rgba(60,120,255,.25)' : 'rgba(255,255,255,.08)';
+    ctx.strokeStyle = it.blue ? 'rgba(120,180,255,.8)' : 'rgba(255,255,255,.4)';
+    ctx.lineWidth=2;
+    ctx.beginPath(); ctx.roundRect(CX-160,y-26,320,52,12); ctx.fill(); ctx.stroke();
+    ctx.fillStyle='#fff'; ctx.font='bold 18px Arial';
+    ctx.fillText(it.t, CX, y+6);
+  });
+  ctx.font='13px Arial'; ctx.fillStyle='#7a8aa8';
+  ctx.fillText('ЛКМ или пробел — выстрел, ПКМ — сменить заряд, P — пауза', CX, CY+215);
+}
+function drawEnd(){
+  buttons=[];
+  const best = loadBest(), bestWave = loadBestWave();
+  if(scene==='lose'){
+    const r = 40 + loseAnim*90;
+    ctx.beginPath(); ctx.arc(CX,CY,r,0,Math.PI*2);
+    ctx.fillStyle='#ffffff'; ctx.fill();
+    ctx.beginPath(); ctx.arc(CX-r*0.3,CY-r*0.3,r*0.3,0,Math.PI*2);
+    ctx.fillStyle='rgba(180,200,230,.6)'; ctx.fill();
+    enemies.forEach(drawEnemy);
+    ctx.fillStyle='#0a0e1a';
+    ctx.font='bold 26px Arial'; ctx.textAlign='center';
+    ctx.fillText('ЗАМОРОЖЕН!', CX, CY+8);
+    if(mode==='endless'){
+      ctx.fillStyle='#6ab0ff'; ctx.font='bold 22px Arial';
+      ctx.fillText('Дожил до волны: '+wave, CX, CY+40);
+    }
+  } else {
+    ctx.fillStyle='#7CFC00';
+    ctx.font='bold 52px Arial'; ctx.textAlign='center';
+    ctx.fillText('ПОБЕДА!', CX, CY-60);
+  }
+  ctx.fillStyle='#fff';
+  ctx.font='26px Arial'; ctx.textAlign='center';
+  const yBase = scene==='lose' ? CY+70 : CY;
+  ctx.fillText('Очки: '+score, CX, yBase);
+  if(newBest){
+    ctx.fillStyle='#ffd700'; ctx.font='bold 20px Arial';
+    ctx.fillText('НОВЫЙ РЕКОРД!', CX, yBase+32);
+  }
+  ctx.fillStyle='#9fb0d0'; ctx.font='16px Arial';
+  ctx.fillText('Рекорд очков: '+Math.max(best,score), CX, yBase+56);
+  const btn = {x:CX-140, y:yBase+76, w:280, h:54, act:()=>{scene='menu';}};
+  buttons=[btn];
+  ctx.fillStyle='rgba(255,255,255,.1)';
+  ctx.strokeStyle='#fff'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.roundRect(btn.x,btn.y,btn.w,btn.h,12); ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#fff'; ctx.font='bold 20px Arial';
+  ctx.fillText('В меню', CX, btn.y+34);
+}
+function draw(){
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle='#0a0e1a'; ctx.fillRect(0,0,W,H);
+  if(scene==='menu'){ drawMenu(); return; }
+  if(scene==='win'||scene==='lose'){ drawEnd(); return; }
+  drawGame();
+}
+
+/* ================= УПРАВЛЕНИЕ ================= */
+function inRect(px,py,r){ return px>=r.x && px<=r.x+r.w && py>=r.y && py<=r.y+r.h; }
+
+function onPointerDown(e){
+  initAudio();
+  const px = e.clientX, py = e.clientY;
+  /* кнопки всегда проверяем первыми */
+  if(scene==='menu' || scene==='win' || scene==='lose'){
+    const b = buttons.find(b=>inRect(px,py,b));
+    if(b){ b.act(); return; }
+    return;
+  }
+  if(scene==='play'){
+    if(inRect(px,py,PB)){ paused=!paused; return; }
+    if(e.button===2) return;   // ПКМ обрабатывает contextmenu
+    aim = Math.atan2(py-CY, px-CX);
+    fire();
+  }
+}
+cv.addEventListener('pointerdown', onPointerDown);
+cv.addEventListener('pointermove', e=>{
+  if(scene==='play' && !paused) aim = Math.atan2(e.clientY-CY, e.clientX-CX);
+});
+cv.addEventListener('contextmenu', e=>{
+  e.preventDefault();
+  if(scene==='play') swapAmmo();
+});
+addEventListener('keydown', e=>{
+  initAudio();
+  if(e.code==='Space'){
+    e.preventDefault();
+    if(scene==='play' && !paused) fire();
+  }
+  if(e.code==='KeyP' || e.code==='Escape'){
+    if(scene==='play') paused = !paused;
+  }
+});
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
